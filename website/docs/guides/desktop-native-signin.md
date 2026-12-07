@@ -12,8 +12,10 @@ ways:
 
 1. **Native sign-in (RFC 8252)** — the app opens your **real system browser**,
    you approve in the browser you already trust, and the app receives tokens it
-   stores in your OS keychain. **No embedded webview, no browser session
-   cookies.** This is the default whenever the gateway supports it.
+   stores as owner-only files in its user-data directory (optionally encrypted
+   with your OS keychain — Settings → Gateway). **No embedded webview, no
+   browser session cookies.** This is the default whenever the gateway
+   supports it.
 2. **Embedded sign-in (legacy fallback)** — the app opens a small in-app
    browser window and captures the gateway's session cookie. Used automatically
    when the gateway is an older build that doesn't advertise native sign-in.
@@ -37,9 +39,10 @@ For Hermes specifically, native sign-in means:
   Firefox / Edge — whatever you use — with your logins, extensions, and
   passkeys intact.
 - **No session cookies.** The app holds an OAuth **access token** (short-lived)
-  and **refresh token**, encrypted at rest via your OS keychain (Electron
-  `safeStorage`). REST calls and WebSocket tickets are authenticated with an
-  `Authorization: Bearer` header, not a cookie jar.
+  and **refresh token**, stored as owner-only files — encrypted at rest via
+  your OS keychain (Electron `safeStorage`) when the opt-in keychain toggle in
+  Settings → Gateway is on. REST calls and WebSocket tickets are authenticated
+  with an `Authorization: Bearer` header, not a cookie jar.
 
 ## How it works
 
@@ -53,7 +56,7 @@ Desktop app                Gateway (/auth/native/*)          Nous Portal (IDP)
    │ ◄─ 302 127.0.0.1/cb?code=… ─┘
    │ 4. POST /auth/native/token (code + PKCE verifier)
    │ ◄─ 5. { access_token, refresh_token, expires_at } ───────┘
-   │ 6. store in OS keychain; use Bearer for REST + WS tickets
+   │ 6. store in local token store; use Bearer for REST + WS tickets
 ```
 
 The gateway **brokers** the flow: it is the authorization server *to the
@@ -74,13 +77,14 @@ an `auth_flows` array:
 
 | `auth_flows` value | Meaning |
 |--------------------|---------|
-| `["cookie", "native_pkce"]` | Gateway supports native sign-in → the app uses it |
+| `["cookie", "native_pkce"]` | Gateway supports native sign-in → the app uses it when at least one advertised provider is not password-only |
 | `["cookie"]` | Gateway supports only the legacy flow → the app uses the embedded webview |
 | *(field absent)* | Older gateway → the app uses the embedded webview |
 
 If native sign-in is advertised but fails for a local reason — e.g. a security
 tool blocks the loopback listener, or you close the browser tab — the app
-**falls back to the embedded flow automatically** so you can still sign in.
+reports the error instead of opening a second, embedded sign-in window; one
+sign-in click opens at most one window.
 
 ## Token lifecycle
 
@@ -88,11 +92,11 @@ tool blocks the loopback listener, or you close the browser tab — the app
   every REST call and when minting a WebSocket ticket.
 - **Refresh token**: longer-lived, rotating. When the access token is near
   expiry the app calls `/auth/native/refresh` to rotate both tokens, then
-  updates the keychain.
+  updates its token store.
 - **Terminal expiry**: if the refresh token is dead (expired / revoked /
   reuse-detected), the app clears its stored tokens and prompts a fresh
   sign-in.
-- **Sign out**: clears both the native tokens (keychain) and any legacy session
+- **Sign out**: clears both the stored native tokens and any legacy session
   cookie for that gateway.
 
 ## For gateway operators
@@ -102,11 +106,20 @@ interactive session provider registered. No configuration is required — the
 `/auth/native/*` routes and the `auth_flows` advertisement are part of the
 dashboard-auth subsystem. OAuth providers (e.g. the bundled **Nous** provider)
 broker the upstream IDP redirect; password providers (e.g. the bundled
-**basic-auth** plugin) land the system browser on the gateway's `/login`
-credential form instead — which is what lets OS password managers (macOS
-Passwords, etc.) autofill the form, something no embedded desktop webview can
-offer. Token-only credentials (e.g. drain) are not interactive sign-ins and do
+**basic-auth** plugin) can land a native client's system browser on the
+gateway's `/login` credential form instead, where OS password managers (macOS
+Passwords, etc.) can autofill it. Hermes Desktop itself currently chooses its
+embedded login window when every advertised provider is password-only (see
+below). Token-only credentials (e.g. drain) are not interactive sign-ins and do
 not advertise `native_pkce`.
+
+From the desktop app, the sign-in button on a Remote gateway form
+(**Sign in with `<provider>`**, or the generic **Sign in** on a password-only
+gateway) picks the flow by capability probe: a gateway that advertises
+`native_pkce` **and** offers a non-password provider runs this system-browser
+PKCE flow, while for a password-only backend Desktop chooses its embedded login
+window rendering the same `/login` form. See [Connecting to a remote
+backend](../user-guide/desktop.md#connecting-to-a-remote-backend).
 
 The relevant endpoints (all public, pre-auth bootstrap, same as the existing
 `/auth/*` OAuth routes):

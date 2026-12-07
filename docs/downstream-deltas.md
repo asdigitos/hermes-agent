@@ -35,32 +35,36 @@ If upstream later makes the patch unnecessary, mark it and remove the code in th
 ### Gateway runtime-provider routing + resolve logging
 - Status: active
 - Scope: `gateway/run.py` (`_resolve_runtime_agent_kwargs`)
-- Reason: we honour `HERMES_INFERENCE_PROVIDER` by passing `requested=` into `resolve_runtime_provider()` and emit a `gateway runtime resolve start/result` log line for routing diagnostics. `resolve_runtime_provider` accepts `requested=` upstream, so this is additive.
+- Reason: we honour `HERMES_INFERENCE_PROVIDER` by passing `requested=` into the resolver and emit a `gateway runtime resolve start/result` log line for routing diagnostics. Upstream now routes through `resolve_runtime_with_fallback(config, requested=...)`, which forwards `requested` to `resolve_runtime_provider` — so the delta is a call-site arg plus logging, still additive and upstream-compatible.
 - Upstream status: not proposed (param is upstream-compatible; only the call-site arg + logging are ours)
-- Revalidation trigger: upstream changing `resolve_runtime_provider` provider-selection semantics.
-- Notes: downstream commit `5d230fcb8` (#11), re-applied to the refactored gateway runtime in the `v2026.8.16` release sync.
+- Revalidation trigger: upstream changing `resolve_runtime_provider` / `resolve_runtime_with_fallback` provider-selection semantics.
+- Notes: downstream commit `5d230fcb8` (#11). Re-applied in the `v2026.8.16` sync, and again in the `v0.23.6` sync where upstream replaced the in-function resolver loop with the shared `resolve_runtime_with_fallback(config, requested=...)`. We pass `requested=os.getenv("HERMES_INFERENCE_PROVIDER")` and keep the start/result log lines.
 
 ### Installed local skill inspect fallback
 - Status: active
-- Scope: `hermes_cli/skills_hub.py`
+- Scope: `hermes_cli/skills_hub.py` (`do_inspect`, `inspect_skill`)
 - Reason: bare-name `hermes skills inspect <name>` should preview an already-installed local skill before consulting remote skill sources.
 - Upstream status: not proposed
 - Revalidation trigger: upstream adding an installed-local fallback to `do_inspect()` / `inspect_skill()`.
-- Notes: downstream commit `5d230fcb8` (#11); the fallback merged cleanly into `v2026.8.16`.
-
-### Mixed-version tool-registry generation compatibility
-- Status: active
-- Scope: `model_tools.py` (`_registry_generation` / tool-definition cache key)
-- Reason: a long-lived process may retain a pre-generation `ToolRegistry` object while newer source code is loaded; a guarded generation read avoids a startup/refresh crash without changing normal cache invalidation.
-- Upstream status: not proposed
-- Revalidation trigger: upstream adopting a migration-safe registry generation accessor or eliminating mixed-version reload paths.
-- Notes: downstream MCP hardening commits preceding #16; re-integrated with the release's scoped, locked tool-definition cache.
+- Notes: downstream commit `5d230fcb8` (#11). The helpers `_load_installed_skill_preview` / `_render_installed_skill_preview` were carried forward verbatim through the `v2026.8.16` and `v0.23.6` syncs; in `v0.23.6` they were re-inserted ahead of upstream's refactored `_resolve_identifier`-based bodies.
 
 ---
 
 ## Removed / upstreamed deltas
 
 Move entries here after they are no longer active.
+
+### Mixed-version tool-registry generation compatibility — SUPERSEDED upstream (2026-12-07 v0.23.6 sync)
+- Status: dropped
+- Scope: was `model_tools.py` (`_registry_generation` / tool-definition cache key)
+- Reason it existed: a long-lived process could retain a pre-generation `ToolRegistry` object while newer source code was loaded; a guarded generation read avoided a startup/refresh crash without changing normal cache invalidation.
+- Resolution: upstream `v0.23.6` turned `model_tools.py` into a thin compatibility shim over `tools/schemas.py` + `tools/calls.py`, and `tools/schemas.py` now owns the scoped, locked tool-definition cache that reads `registry._generation` directly (a real attribute since the registry refactor). The downstream guard is no longer reachable, so `model_tools.py` and `tests/tools/test_model_tools.py` were resolved entirely to upstream and the `_registry_generation` test was dropped.
+
+### User-configurable generation caps (max_tokens propagation) — SUPERSEDED upstream (2026-12-07 v0.23.6 sync)
+- Status: dropped
+- Scope: was `tests/gateway/test_max_tokens_propagation.py` (regression test for `#20741`)
+- Reason it existed: guard the precedence `HERMES_MAX_TOKENS` > `model.max_tokens` > per-provider `max_output_tokens` > `None` for the gateway-spawned agent.
+- Resolution: upstream `v0.23.6` **deliberately removed** user-configurable generation caps — `tests/gateway/test_output_caps_removed.py` asserts config (`HERMES_MAX_TOKENS`, `model.max_tokens`, provider `max_output_tokens`) no longer changes runtime output; wire budgets remain internal. The downstream test asserted the opposite behavior, so it was deleted in favor of upstream's tests (`tests/gateway/test_output_caps_removed.py`, `evals/output_caps_*`).
 
 ### Slack thinking-steps card + tool-call record — SUPERSEDED upstream (2026-08-17 sync)
 - Status: dropped
