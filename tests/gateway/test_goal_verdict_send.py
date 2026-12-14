@@ -27,9 +27,17 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
 
-    from hermes_cli import goals
-
+    from hermes_cli.goals import manager as goals
     goals._DB_CACHE.clear()
+    # Pre-warm the SessionDB cache from this SYNC context. The tests call
+    # GoalManager.set() on the event-loop thread, where _get_session_db()
+    # refuses to construct SessionDB inline (loop-liveness guard) and only
+    # waits _DB_BOOTSTRAP_LOOP_WAIT_S for a background bootstrap. On a loaded
+    # CI runner the init overruns that window, the goal write is silently
+    # dropped by design, and the continuation path no-ops — the recurring
+    # sends == [] flake. Warming here uses the direct construction path, so
+    # the loop-thread set() always finds a cached DB.
+    goals._get_session_db()
     yield home
     goals._DB_CACHE.clear()
 
@@ -61,7 +69,7 @@ class _RecordingAdapter:
         return _R()
 
 
-def _make_runner_with_adapter(session_id: str = None):
+def _make_runner_with_adapter(session_id: str | None = None):
     from gateway.run import GatewayRunner
     import uuid
 
@@ -71,11 +79,9 @@ def _make_runner_with_adapter(session_id: str = None):
     )
     runner.adapters = {}
     runner._running_agents = {}
-    runner._running_agents_ts = {}
-    runner._queued_events = {}
 
     src = _make_source()
-    # Default to a unique session_id so xdist parallel runs on the same worker
+    # Default to a unique session_id so parallel runs
     # don't see each other's GoalManager state (DEFAULT_DB_PATH gets frozen at
     # module-import time, defeating per-test HERMES_HOME monkeypatches).
     session_entry = SessionEntry(
@@ -96,6 +102,18 @@ def _make_runner_with_adapter(session_id: str = None):
     return runner, adapter, session_entry, src
 
 
+async def _drain_until(condition, timeout=5.0):
+    """Yield to the event loop until ``condition()`` is truthy (bounded).
+
+    The goal-continuation path finishes its sends/enqueues on spawned tasks;
+    a fixed 0.05s sleep raced them on loaded CI runners (#88975). Returns as
+    soon as the condition holds — the asserts after the call stay exact.
+    """
+    deadline = asyncio.get_event_loop().time() + timeout
+    while not condition() and asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+
+
 @pytest.mark.asyncio
 async def test_goal_verdict_continue_enqueues_continuation(hermes_home):
     """When the judge says continue, both the 'continuing' status and the
@@ -109,13 +127,13 @@ async def test_goal_verdict_continue_enqueues_continuation(hermes_home):
     mgr = GoalManager(session_entry.session_id)
     mgr.set("polish the docs")
 
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "still needs work", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "still needs work", False, None, False)):
         await runner._post_turn_goal_continuation(
             session_entry=session_entry,
             source=src,
             final_response="here's a partial edit",
         )
-        await asyncio.sleep(0.05)
+        await _drain_until(lambda: adapter.sends and adapter._pending_messages)
 
     # Status line sent back
     assert len(adapter.sends) == 1
@@ -137,13 +155,13 @@ async def test_goal_verdict_budget_exhausted_sends_pause(hermes_home):
     state.turns_used = 2
     save_goal(session_entry.session_id, state)
 
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "keep going", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "keep going", False, None, False)):
         await runner._post_turn_goal_continuation(
             session_entry=session_entry,
             source=src,
             final_response="still partial",
         )
-        await asyncio.sleep(0.05)
+        await _drain_until(lambda: adapter.sends)
 
     assert len(adapter.sends) == 1
     content = adapter.sends[0]["content"]

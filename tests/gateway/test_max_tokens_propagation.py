@@ -1,17 +1,16 @@
-"""Regression tests for max_tokens propagation from config.yaml to AIAgent.
+"""Regression test for the downstream gateway provider override.
 
-Covers #20741: `model.max_tokens` was silently dropped before reaching the
-gateway-spawned agent, so providers without a hardcoded default (OpenRouter
-free models, Ollama Cloud, custom OpenAI-compatible endpoints) truncated long
-generations with `finish_reason="length"`.
+Downstream delta (see docs/downstream-deltas.md): the managed gateway service
+sets ``HERMES_INFERENCE_PROVIDER`` and the gateway runtime resolver must forward
+it as ``requested=`` into shared provider resolution, so the operator override
+survives.
 
-Precedence verified here:
-    HERMES_MAX_TOKENS env  >  model.max_tokens  >  per-provider
-    max_output_tokens  >  None
+(Upstream v1.0.3 moved ``model.max_tokens`` handling out of the gateway runtime
+resolver entirely, so the former max_tokens propagation tests no longer apply and
+were removed with this sync.)
 """
 
 import importlib
-import os
 import sys
 import textwrap
 
@@ -56,43 +55,6 @@ def isolated_home(tmp_path, monkeypatch):
             if k.startswith(("hermes_cli", "gateway")):
                 del sys.modules[k]
         sys.modules.update(_saved)
-
-
-def test_top_level_max_tokens_propagates(isolated_home):
-    """model.max_tokens is read into the gateway runtime kwargs (#20741)."""
-    write_cfg, fresh_gateway = isolated_home
-    write_cfg(
-        """
-        model:
-          default: glm-5.1
-          provider: openrouter
-          max_tokens: 16384
-        """
-    )
-    grun = fresh_gateway()
-    kw = grun._resolve_runtime_agent_kwargs()
-    assert kw["max_tokens"] == 16384
-
-
-def test_per_provider_max_output_tokens_fallback(isolated_home):
-    """A custom provider's max_output_tokens fills in when no global is set."""
-    write_cfg, fresh_gateway = isolated_home
-    write_cfg(
-        """
-        model:
-          default: glm-5.1
-          provider: mylocal
-        providers:
-          mylocal:
-            api: http://localhost:11434/v1
-            api_key: sk-test
-            default_model: glm-5.1
-            max_output_tokens: 12000
-        """
-    )
-    grun = fresh_gateway()
-    kw = grun._resolve_runtime_agent_kwargs()
-    assert kw["max_tokens"] == 12000
 
 
 def test_inference_provider_env_override_is_forwarded(isolated_home, monkeypatch):
